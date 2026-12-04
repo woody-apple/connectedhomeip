@@ -25,6 +25,7 @@
 
 #include <optional>
 #include <type_traits>
+#include <utility>
 
 #if CHIP_CRYPTO_BORINGSSL
 #include <openssl/aead.h>
@@ -44,6 +45,11 @@
 #include <openssl/sha.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+
+#if !CHIP_CRYPTO_BORINGSSL && OPENSSL_VERSION_NUMBER >= 0x30000000L
+#include <openssl/core_names.h>
+#include <openssl/params.h>
+#endif
 
 #include <lib/asn1/ASN1.h>
 #include <lib/core/CHIPSafeCasts.h>
@@ -738,29 +744,15 @@ CHIP_ERROR HMAC_sha::HMAC_SHA256(const uint8_t * key, size_t key_length, const u
     VerifyOrReturnError(out_length >= kSHA256_Hash_Length, CHIP_ERROR_INVALID_ARGUMENT);
     VerifyOrReturnError(out_buffer != nullptr, CHIP_ERROR_INVALID_ARGUMENT);
 
-    CHIP_ERROR error         = CHIP_ERROR_INTERNAL;
-    int error_openssl        = 0;
+    VerifyOrReturnError(CanCastTo<boringssl_size_t_openssl_int>(key_length), CHIP_ERROR_INVALID_ARGUMENT);
+
     unsigned int mac_out_len = 0;
+    VerifyOrReturnError(HMAC(EVP_sha256(), Uint8::to_const_uchar(key), static_cast<boringssl_size_t_openssl_int>(key_length),
+                             Uint8::to_const_uchar(message), message_length, Uint8::to_uchar(out_buffer), &mac_out_len) != nullptr,
+                        CHIP_ERROR_INTERNAL);
+    VerifyOrReturnError(mac_out_len == kSHA256_Hash_Length, CHIP_ERROR_INTERNAL);
 
-    HMAC_CTX * mac_ctx = HMAC_CTX_new();
-    VerifyOrExit(mac_ctx != nullptr, error = CHIP_ERROR_INTERNAL);
-
-    VerifyOrExit(CanCastTo<boringssl_size_t_openssl_int>(key_length), error = CHIP_ERROR_INVALID_ARGUMENT);
-    error_openssl = HMAC_Init_ex(mac_ctx, Uint8::to_const_uchar(key), static_cast<boringssl_size_t_openssl_int>(key_length),
-                                 EVP_sha256(), nullptr);
-    VerifyOrExit(error_openssl == 1, error = CHIP_ERROR_INTERNAL);
-
-    error_openssl = HMAC_Update(mac_ctx, Uint8::to_const_uchar(message), message_length);
-    VerifyOrExit(error_openssl == 1, error = CHIP_ERROR_INTERNAL);
-
-    mac_out_len   = static_cast<unsigned int>(CHIP_CRYPTO_HASH_LEN_BYTES);
-    error_openssl = HMAC_Final(mac_ctx, Uint8::to_uchar(out_buffer), &mac_out_len);
-    VerifyOrExit(error_openssl == 1, error = CHIP_ERROR_INTERNAL);
-
-    error = CHIP_NO_ERROR;
-exit:
-    HMAC_CTX_free(mac_ctx);
-    return error;
+    return CHIP_NO_ERROR;
 }
 
 CHIP_ERROR HMAC_sha::HMAC_SHA256(const Hmac128KeyHandle & key, const uint8_t * message, size_t message_length, uint8_t * out_buffer,
@@ -836,6 +828,76 @@ ECName MapECName(SupportedECPKeyTypes keyType)
     }
 }
 
+CHIP_ERROR CreateEvpPkeyFromP256PublicKey(const P256PublicKey & key, ScopedEvpPkey & out_evp_pkey)
+{
+    out_evp_pkey.reset();
+
+    int nid = GetNidForCurve(MapECName(key.Type()));
+    VerifyOrReturnError(nid != NID_undef, CHIP_ERROR_INTERNAL);
+
+    // BoringSSL has no EVP_PKEY_fromdata, and OpenSSL 3.0 deprecates the EC_KEY functions.
+#if CHIP_CRYPTO_BORINGSSL || OPENSSL_VERSION_NUMBER < 0x30000000L
+    // EVP_PKEY_set1_EC_KEY takes its own reference to ec_key, so this one is dropped on the way out.
+    ScopedEcKey ec_key(EC_KEY_new_by_curve_name(nid));
+    VerifyOrReturnError(ec_key, CHIP_ERROR_INTERNAL);
+
+    ScopedEcGroup group(EC_GROUP_new_by_curve_name(nid));
+    VerifyOrReturnError(group, CHIP_ERROR_INTERNAL);
+
+    ScopedEcPoint point(EC_POINT_new(group.get()));
+    VerifyOrReturnError(point, CHIP_ERROR_INTERNAL);
+
+    VerifyOrReturnError(EC_POINT_oct2point(group.get(), point.get(), Uint8::to_const_uchar(key), key.Length(), nullptr) == 1,
+                        CHIP_ERROR_INTERNAL);
+    VerifyOrReturnError(EC_KEY_set_public_key(ec_key.get(), point.get()) == 1, CHIP_ERROR_INTERNAL);
+
+    ScopedEvpPkey evp_pkey(EVP_PKEY_new());
+    VerifyOrReturnError(evp_pkey, CHIP_ERROR_INTERNAL);
+
+    VerifyOrReturnError(EVP_PKEY_set1_EC_KEY(evp_pkey.get(), ec_key.get()) == 1, CHIP_ERROR_INTERNAL);
+#else
+    ScopedEvpPkeyCtx import_ctx(EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr));
+    VerifyOrReturnError(import_ctx, CHIP_ERROR_INTERNAL);
+
+    // OSSL_PARAM_construct_* take non-const pointers, but EVP_PKEY_fromdata only reads through them.
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, const_cast<char *>(OBJ_nid2sn(nid)), 0),
+        OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, const_cast<uint8_t *>(key.ConstBytes()), key.Length()),
+        OSSL_PARAM_construct_end(),
+    };
+
+    EVP_PKEY * imported_key = nullptr;
+    VerifyOrReturnError(EVP_PKEY_fromdata_init(import_ctx.get()) == 1, CHIP_ERROR_INTERNAL);
+    // OpenSSL before 3.0.2 leaves an allocated key in imported_key when the import fails.
+    const int import_result = EVP_PKEY_fromdata(import_ctx.get(), &imported_key, EVP_PKEY_PUBLIC_KEY, params);
+    ScopedEvpPkey evp_pkey(imported_key);
+    VerifyOrReturnError(import_result == 1, CHIP_ERROR_INTERNAL);
+#endif
+
+    out_evp_pkey = std::move(evp_pkey);
+    return CHIP_NO_ERROR;
+}
+
+namespace {
+
+// Runs the crypto library's public key validation on `pkey`.
+CHIP_ERROR CheckP256PublicKey(EVP_PKEY * pkey)
+{
+    // BoringSSL has no EVP_PKEY_public_check_quick, and OpenSSL 3.0 deprecates EC_KEY_check_key.
+#if CHIP_CRYPTO_BORINGSSL || OPENSSL_VERSION_NUMBER < 0x30000000L
+    const EC_KEY * ec_key = EVP_PKEY_get0_EC_KEY(pkey);
+    VerifyOrReturnError(ec_key != nullptr, CHIP_ERROR_INTERNAL);
+    VerifyOrReturnError(EC_KEY_check_key(ec_key) == 1, CHIP_ERROR_INTERNAL);
+#else
+    ScopedEvpPkeyCtx check_ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, pkey, nullptr));
+    VerifyOrReturnError(check_ctx, CHIP_ERROR_NO_MEMORY);
+    VerifyOrReturnError(EVP_PKEY_public_check_quick(check_ctx.get()) == 1, CHIP_ERROR_INTERNAL);
+#endif
+    return CHIP_NO_ERROR;
+}
+
+} // namespace
+
 CHIP_ERROR P256PublicKey::ECDSA_validate_msg_signature(const uint8_t * msg, const size_t msg_length,
                                                        const P256ECDSASignature & signature) const
 {
@@ -851,91 +913,30 @@ CHIP_ERROR P256PublicKey::ECDSA_validate_msg_signature(const uint8_t * msg, cons
 CHIP_ERROR P256PublicKey::ECDSA_validate_hash_signature(const uint8_t * hash, const size_t hash_length,
                                                         const P256ECDSASignature & signature) const
 {
+    VerifyOrReturnError(hash != nullptr, CHIP_ERROR_INVALID_ARGUMENT);
+    VerifyOrReturnError(hash_length == kSHA256_Hash_Length, CHIP_ERROR_INVALID_ARGUMENT);
+    VerifyOrReturnError(signature.Length() == kP256_ECDSA_Signature_Length_Raw, CHIP_ERROR_INVALID_ARGUMENT);
+
     ERR_clear_error();
-    CHIP_ERROR error     = CHIP_ERROR_INTERNAL;
-    int nid              = NID_undef;
-    EC_KEY * ec_key      = nullptr;
-    EC_POINT * key_point = nullptr;
-    EC_GROUP * ec_group  = nullptr;
-    ECDSA_SIG * ec_sig   = nullptr;
-    BIGNUM * r           = nullptr;
-    BIGNUM * s           = nullptr;
-    int result           = 0;
+    auto logErrorsOnExit = ScopeExit([] { SSLErrorLog(); });
 
-    VerifyOrExit(hash != nullptr, error = CHIP_ERROR_INVALID_ARGUMENT);
-    VerifyOrExit(hash_length == kSHA256_Hash_Length, error = CHIP_ERROR_INVALID_ARGUMENT);
-    VerifyOrExit(signature.Length() == kP256_ECDSA_Signature_Length_Raw, error = CHIP_ERROR_INVALID_ARGUMENT);
+    ScopedEvpPkey pkey;
+    ReturnErrorOnFailure(CreateEvpPkeyFromP256PublicKey(*this, pkey));
+    ReturnErrorOnFailure(CheckP256PublicKey(pkey.get()));
 
-    nid = GetNidForCurve(MapECName(Type()));
-    VerifyOrExit(nid != NID_undef, error = CHIP_ERROR_INVALID_ARGUMENT);
+    uint8_t der_signature[kMax_ECDSA_Signature_Length_Der];
+    MutableByteSpan der_signature_span(der_signature);
+    ReturnErrorOnFailure(
+        EcdsaRawSignatureToAsn1(kP256_FE_Length, ByteSpan(signature.ConstBytes(), signature.Length()), der_signature_span));
 
-    ec_group = EC_GROUP_new_by_curve_name(nid);
-    VerifyOrExit(ec_group != nullptr, error = CHIP_ERROR_NO_MEMORY);
+    ScopedEvpPkeyCtx verify_ctx(EVP_PKEY_CTX_new(pkey.get(), nullptr));
+    VerifyOrReturnError(verify_ctx, CHIP_ERROR_NO_MEMORY);
+    VerifyOrReturnError(EVP_PKEY_verify_init(verify_ctx.get()) == 1, CHIP_ERROR_INTERNAL);
+    VerifyOrReturnError(
+        EVP_PKEY_verify(verify_ctx.get(), der_signature, der_signature_span.size(), Uint8::to_const_uchar(hash), hash_length) == 1,
+        CHIP_ERROR_INVALID_SIGNATURE);
 
-    key_point = EC_POINT_new(ec_group);
-    VerifyOrExit(key_point != nullptr, error = CHIP_ERROR_NO_MEMORY);
-
-    result = EC_POINT_oct2point(ec_group, key_point, Uint8::to_const_uchar(*this), Length(), nullptr);
-    VerifyOrExit(result == 1, error = CHIP_ERROR_INTERNAL);
-
-    ec_key = EC_KEY_new_by_curve_name(nid);
-    VerifyOrExit(ec_key != nullptr, error = CHIP_ERROR_NO_MEMORY);
-
-    result = EC_KEY_set_public_key(ec_key, key_point);
-    VerifyOrExit(result == 1, error = CHIP_ERROR_INTERNAL);
-
-    result = EC_KEY_check_key(ec_key);
-    VerifyOrExit(result == 1, error = CHIP_ERROR_INTERNAL);
-
-    // Build-up the signature object from raw <r,s> tuple
-    r = BN_bin2bn(Uint8::to_const_uchar(signature.ConstBytes()) + 0u, kP256_FE_Length, nullptr);
-    VerifyOrExit(r != nullptr, error = CHIP_ERROR_NO_MEMORY);
-
-    s = BN_bin2bn(Uint8::to_const_uchar(signature.ConstBytes()) + kP256_FE_Length, kP256_FE_Length, nullptr);
-    VerifyOrExit(s != nullptr, error = CHIP_ERROR_NO_MEMORY);
-
-    ec_sig = ECDSA_SIG_new();
-    VerifyOrExit(ec_sig != nullptr, error = CHIP_ERROR_NO_MEMORY);
-
-    result = ECDSA_SIG_set0(ec_sig, r, s);
-    VerifyOrExit(result == 1, error = CHIP_ERROR_INTERNAL);
-
-    result = ECDSA_do_verify(Uint8::to_const_uchar(hash), static_cast<boringssl_size_t_openssl_int>(hash_length), ec_sig, ec_key);
-    VerifyOrExit(result == 1, error = CHIP_ERROR_INVALID_SIGNATURE);
-    error = CHIP_NO_ERROR;
-
-exit:
-    SSLErrorLog();
-    if (ec_sig != nullptr)
-    {
-        ECDSA_SIG_free(ec_sig);
-
-        // After ECDSA_SIG_set0 succeeds, r and s memory is managed by ECDSA_SIG object.
-        // We set to nullptr so that we don't try to double-free
-        r = nullptr;
-        s = nullptr;
-    }
-    if (s != nullptr)
-    {
-        BN_clear_free(s);
-    }
-    if (r != nullptr)
-    {
-        BN_clear_free(r);
-    }
-    if (ec_key != nullptr)
-    {
-        EC_KEY_free(ec_key);
-    }
-    if (key_point != nullptr)
-    {
-        EC_POINT_clear_free(key_point);
-    }
-    if (ec_group != nullptr)
-    {
-        EC_GROUP_free(ec_group);
-    }
-    return error;
+    return CHIP_NO_ERROR;
 }
 
 void ClearSecretData(uint8_t * buf, size_t len)
@@ -1392,9 +1393,9 @@ CHIP_ERROR VerifyAttestationCertificateFormat(const ByteSpan & cert, Attestation
 
     for (int i = 0; i < X509_get_ext_count(x509Cert); i++)
     {
-        X509_EXTENSION * ex = X509_get_ext(x509Cert, i);
-        ASN1_OBJECT * obj   = X509_EXTENSION_get_object(ex);
-        bool isCritical     = X509_EXTENSION_get_critical(ex) == 1;
+        auto * ex       = X509_get_ext(x509Cert, i);
+        auto * obj      = X509_EXTENSION_get_object(ex);
+        bool isCritical = X509_EXTENSION_get_critical(ex) == 1;
 
         switch (OBJ_obj2nid(obj))
         {
@@ -1442,14 +1443,14 @@ CHIP_ERROR VerifyAttestationCertificateFormat(const ByteSpan & cert, Attestation
         case NID_subject_key_identifier: {
             VerifyOrExit(!isCritical && !extSKIDPresent, err = CHIP_ERROR_INTERNAL);
             const ASN1_OCTET_STRING * pSKID = X509_get0_subject_key_id(x509Cert);
-            VerifyOrExit(pSKID != nullptr && pSKID->length == kSubjectKeyIdentifierLength, err = CHIP_ERROR_INTERNAL);
+            VerifyOrExit(pSKID != nullptr && ASN1_STRING_length(pSKID) == kSubjectKeyIdentifierLength, err = CHIP_ERROR_INTERNAL);
             extSKIDPresent = true;
             break;
         }
         case NID_authority_key_identifier: {
             VerifyOrExit(!isCritical && !extAKIDPresent, err = CHIP_ERROR_INTERNAL);
             const ASN1_OCTET_STRING * pAKID = X509_get0_authority_key_id(x509Cert);
-            VerifyOrExit(pAKID != nullptr && pAKID->length == kAuthorityKeyIdentifierLength, err = CHIP_ERROR_INTERNAL);
+            VerifyOrExit(pAKID != nullptr && ASN1_STRING_length(pAKID) == kAuthorityKeyIdentifierLength, err = CHIP_ERROR_INTERNAL);
             extAKIDPresent = true;
             break;
         }
@@ -1544,7 +1545,8 @@ CHIP_ERROR ValidateCertificateChain(const uint8_t * rootCertificate, size_t root
         ASN1_TIME * pNotBefore = X509_getm_notBefore(x509LeafCertificate);
         VerifyOrExit(pNotBefore != nullptr,
                      (result = CertificateChainValidationResult::kLeafFormatInvalid, err = CHIP_ERROR_INTERNAL));
-        CharSpan asn1TimeSpan(reinterpret_cast<char *>(pNotBefore->data), static_cast<size_t>(pNotBefore->length));
+        CharSpan asn1TimeSpan(reinterpret_cast<const char *>(ASN1_STRING_get0_data(pNotBefore)),
+                              static_cast<size_t>(ASN1_STRING_length(pNotBefore)));
 
         VerifyOrExit(CHIP_NO_ERROR == asn1Time.ImportFrom_ASN1_TIME_string(asn1TimeSpan),
                      (result = CertificateChainValidationResult::kLeafFormatInvalid, err = CHIP_ERROR_INTERNAL));
@@ -1714,13 +1716,13 @@ CHIP_ERROR ExtractKIDFromX509Cert(bool isSKID, const ByteSpan & certificate, Mut
 
     kidString = isSKID ? X509_get0_subject_key_id(x509certificate) : X509_get0_authority_key_id(x509certificate);
     VerifyOrExit(kidString != nullptr, err = CHIP_ERROR_NOT_FOUND);
-    VerifyOrExit(CanCastTo<size_t>(kidString->length), err = CHIP_ERROR_INVALID_ARGUMENT);
-    VerifyOrExit(kidString->length == kSubjectKeyIdentifierLength, err = CHIP_ERROR_WRONG_CERT_TYPE);
-    VerifyOrExit(static_cast<size_t>(kidString->length) <= kid.size(), err = CHIP_ERROR_BUFFER_TOO_SMALL);
+    VerifyOrExit(CanCastTo<size_t>(ASN1_STRING_length(kidString)), err = CHIP_ERROR_INVALID_ARGUMENT);
+    VerifyOrExit(ASN1_STRING_length(kidString) == kSubjectKeyIdentifierLength, err = CHIP_ERROR_WRONG_CERT_TYPE);
+    VerifyOrExit(static_cast<size_t>(ASN1_STRING_length(kidString)) <= kid.size(), err = CHIP_ERROR_BUFFER_TOO_SMALL);
 
-    memcpy(kid.data(), kidString->data, static_cast<size_t>(kidString->length));
+    memcpy(kid.data(), ASN1_STRING_get0_data(kidString), static_cast<size_t>(ASN1_STRING_length(kidString)));
 
-    kid.reduce_size(static_cast<size_t>(kidString->length));
+    kid.reduce_size(static_cast<size_t>(ASN1_STRING_length(kidString)));
 
 exit:
     X509_free(x509certificate);
@@ -1910,13 +1912,14 @@ CHIP_ERROR ExtractSerialNumberFromX509Cert(const ByteSpan & certificate, Mutable
 
     serialNumberASN1 = X509_get_serialNumber(x509certificate);
     VerifyOrExit(serialNumberASN1 != nullptr, err = CHIP_ERROR_INTERNAL);
-    VerifyOrExit(serialNumberASN1->data != nullptr, err = CHIP_ERROR_INTERNAL);
-    VerifyOrExit(CanCastTo<size_t>(serialNumberASN1->length), err = CHIP_ERROR_INTERNAL);
+    VerifyOrExit(ASN1_STRING_get0_data(serialNumberASN1) != nullptr, err = CHIP_ERROR_INTERNAL);
+    VerifyOrExit(CanCastTo<size_t>(ASN1_STRING_length(serialNumberASN1)), err = CHIP_ERROR_INTERNAL);
 
-    serialNumberLen = static_cast<size_t>(serialNumberASN1->length);
+    serialNumberLen = static_cast<size_t>(ASN1_STRING_length(serialNumberASN1));
     VerifyOrExit(serialNumberLen <= serialNumber.size(), err = CHIP_ERROR_BUFFER_TOO_SMALL);
 
-    memcpy(serialNumber.data(), serialNumberASN1->data, serialNumberLen);
+    // OpenSSL stores an ASN1_INTEGER as a magnitude (sign in the type), so a DER sign byte can never be present here.
+    memcpy(serialNumber.data(), ASN1_STRING_get0_data(serialNumberASN1), serialNumberLen);
     serialNumber.reduce_size(serialNumberLen);
 
 exit:
@@ -1926,6 +1929,20 @@ exit:
 }
 
 namespace {
+
+// X509_NAME_get0_der() takes a non-const X509_NAME* on BoringSSL (it is read-only regardless),
+// while OpenSSL 3.x/4.x declare it as taking const. This wrapper isolates the backend-specific
+// signature difference so callers can pass a const X509_NAME* on both backends without casting
+// away const in the OpenSSL build.
+inline int X509NameGet0Der(const X509_NAME * name, const uint8_t ** pDer, size_t * pDerLen)
+{
+#if CHIP_CRYPTO_BORINGSSL
+    return X509_NAME_get0_der(const_cast<X509_NAME *>(name), pDer, pDerLen);
+#else
+    return X509_NAME_get0_der(name, pDer, pDerLen);
+#endif // CHIP_CRYPTO_BORINGSSL
+}
+
 CHIP_ERROR ExtractRawDNFromX509Cert(bool extractSubject, const ByteSpan & certificate, MutableByteSpan & dn)
 {
     CHIP_ERROR err                       = CHIP_NO_ERROR;
@@ -1933,7 +1950,7 @@ CHIP_ERROR ExtractRawDNFromX509Cert(bool extractSubject, const ByteSpan & certif
     X509 * x509certificate               = nullptr;
     auto * pCertificate                  = Uint8::to_const_uchar(certificate.data());
     const unsigned char ** ppCertificate = &pCertificate;
-    X509_NAME * distinguishedName        = nullptr;
+    const X509_NAME * distinguishedName  = nullptr;
     const uint8_t * pDistinguishedName   = nullptr;
     size_t distinguishedNameLen          = 0;
 
@@ -1952,7 +1969,7 @@ CHIP_ERROR ExtractRawDNFromX509Cert(bool extractSubject, const ByteSpan & certif
     }
     VerifyOrExit(distinguishedName != nullptr, err = CHIP_ERROR_INTERNAL);
 
-    result = X509_NAME_get0_der(distinguishedName, &pDistinguishedName, &distinguishedNameLen);
+    result = X509NameGet0Der(distinguishedName, &pDistinguishedName, &distinguishedNameLen);
     VerifyOrExit(result == 1, err = CHIP_ERROR_INTERNAL);
     err = CopySpanToMutableSpan(ByteSpan(pDistinguishedName, distinguishedNameLen), dn);
 
@@ -2003,7 +2020,7 @@ CHIP_ERROR ExtractVIDPIDFromX509Cert(const ByteSpan & certificate, AttestationCe
     CHIP_ERROR err                     = CHIP_NO_ERROR;
     X509 * x509certificate             = nullptr;
     const unsigned char * pCertificate = certificate.data();
-    X509_NAME * subject                = nullptr;
+    const X509_NAME * subject          = nullptr;
     int x509EntryCountIdx              = 0;
     AttestationCertVidPid vidpidFromCN;
 
@@ -2017,9 +2034,9 @@ CHIP_ERROR ExtractVIDPIDFromX509Cert(const ByteSpan & certificate, AttestationCe
 
     for (x509EntryCountIdx = 0; x509EntryCountIdx < X509_NAME_entry_count(subject); ++x509EntryCountIdx)
     {
-        X509_NAME_ENTRY * name_entry = X509_NAME_get_entry(subject, x509EntryCountIdx);
+        const X509_NAME_ENTRY * name_entry = X509_NAME_get_entry(subject, x509EntryCountIdx);
         VerifyOrExit(name_entry != nullptr, err = CHIP_ERROR_INTERNAL);
-        ASN1_OBJECT * object = X509_NAME_ENTRY_get_object(name_entry);
+        const ASN1_OBJECT * object = X509_NAME_ENTRY_get_object(name_entry);
         VerifyOrExit(object != nullptr, err = CHIP_ERROR_INTERNAL);
 
         DNAttrType attrType = DNAttrType::kUnspecified;
@@ -2038,9 +2055,9 @@ CHIP_ERROR ExtractVIDPIDFromX509Cert(const ByteSpan & certificate, AttestationCe
 
         if (attrType != DNAttrType::kUnspecified)
         {
-            ASN1_STRING * data_entry = X509_NAME_ENTRY_get_data(name_entry);
+            const ASN1_STRING * data_entry = X509_NAME_ENTRY_get_data(name_entry);
             VerifyOrExit(data_entry != nullptr, err = CHIP_ERROR_INTERNAL);
-            unsigned char * str = ASN1_STRING_data(data_entry);
+            const unsigned char * str = ASN1_STRING_get0_data(data_entry);
             VerifyOrExit(str != nullptr, err = CHIP_ERROR_INTERNAL);
             int len = ASN1_STRING_length(data_entry);
             VerifyOrExit(CanCastTo<size_t>(len), err = CHIP_ERROR_INTERNAL);
@@ -2070,8 +2087,8 @@ CHIP_ERROR ReplaceCertIfResignedCertFound(const ByteSpan & referenceCertificate,
     X509 * x509ReferenceCertificate       = nullptr;
     X509 * x509CandidateCertificate       = nullptr;
     const uint8_t * pReferenceCertificate = referenceCertificate.data();
-    X509_NAME * referenceSubject          = nullptr;
-    X509_NAME * candidateSubject          = nullptr;
+    const X509_NAME * referenceSubject    = nullptr;
+    const X509_NAME * candidateSubject    = nullptr;
     uint8_t referenceSKIDBuf[kSubjectKeyIdentifierLength];
     uint8_t candidateSKIDBuf[kSubjectKeyIdentifierLength];
     MutableByteSpan referenceSKID(referenceSKIDBuf);
