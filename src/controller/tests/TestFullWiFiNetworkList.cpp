@@ -366,18 +366,32 @@ TEST_F(AutoCommissionerFullWiFiNetworkListTest, BoundsExceededAgainEndsTheAttemp
     EXPECT_EQ(status.networkCommissioningStatus.Value(), NetworkCommissioningStatusEnum::kBoundsExceeded);
 }
 
-TEST_F(AutoCommissionerFullWiFiNetworkListTest, BoundsExceededAgainFailsOverToTheSecondaryNetwork)
+// If the secondary network then succeeded, commissioning would keep the removals although the Wi-Fi network was never added.
+TEST_F(AutoCommissionerFullWiFiNetworkListTest, BoundsExceededWithASecondaryNetworkFailsOverWithoutRemovingNetworks)
 {
     ConfigureWiFi(kRootEndpointId, /* threadEndpoint = */ 1);
-    FailWiFiNetworkSetup(NetworkCommissioningStatusEnum::kBoundsExceeded);
-    ASSERT_EQ(NextStage(), kReadWiFiNetworks);
-    FinishReadWiFiNetworks(NetworkList(1, { ByteSpan(kOldSsid) }));
-    FinishStage(kRemoveOtherWiFiNetwork);
-    ASSERT_EQ(NextStage(), kWiFiNetworkSetup);
 
     FailWiFiNetworkSetup(NetworkCommissioningStatusEnum::kBoundsExceeded);
     EXPECT_TRUE(mAccess.TryingSecondaryNetwork());
     EXPECT_EQ(NextStage(), kThreadNetworkSetup);
+    for (CommissioningStage stage : mStages.mStarted)
+    {
+        EXPECT_NE(stage, kReadWiFiNetworks);
+        EXPECT_NE(stage, kRemoveOtherWiFiNetwork);
+    }
+}
+
+// No network is left to fail over to, so the fail-safe reverts the removals if this attempt fails.
+TEST_F(AutoCommissionerFullWiFiNetworkListTest, BoundsExceededOnTheSecondaryNetworkMakesRoom)
+{
+    ConfigureWiFi(/* wifiEndpoint = */ 1, /* threadEndpoint = */ kRootEndpointId);
+    FinishStage(kThreadNetworkSetup, CHIP_ERROR_INTERNAL);
+    ASSERT_TRUE(mAccess.TryingSecondaryNetwork());
+    ASSERT_EQ(NextStage(), kWiFiNetworkSetup);
+
+    FailWiFiNetworkSetup(NetworkCommissioningStatusEnum::kBoundsExceeded);
+    EXPECT_EQ(NextStage(), kReadWiFiNetworks);
+    EXPECT_EQ(mAccess.GetEndpoint(kReadWiFiNetworks), 1);
 }
 
 TEST_F(AutoCommissionerFullWiFiNetworkListTest, OtherStatusesStillEndTheAttempt)

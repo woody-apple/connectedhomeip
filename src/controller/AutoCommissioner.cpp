@@ -959,11 +959,11 @@ CHIP_ERROR AutoCommissioner::CommissioningStepFinished(CHIP_ERROR err, Commissio
     }
 
     if (!mStopCommissioning && err != CHIP_NO_ERROR && report.stageCompleted == CommissioningStage::kWiFiNetworkSetup &&
-        !mMadeRoomInWiFiNetworkList && report.Is<NetworkCommissioningStatusInfo>() &&
+        !mMadeRoomInWiFiNetworkList && !TryingPrimaryNetwork() && report.Is<NetworkCommissioningStatusInfo>() &&
         report.Get<NetworkCommissioningStatusInfo>().networkCommissioningStatus ==
             app::Clusters::NetworkCommissioning::NetworkCommissioningStatusEnum::kBoundsExceeded)
     {
-        // Safe to edit: the fail-safe reverts the network list if this attempt fails.
+        // Safe to edit: no other network is left to try, so if this attempt fails the fail-safe reverts the removals.
         ChipLogProgress(Controller, "Wi-Fi network list is full, removing the other networks on it before retrying");
         mMadeRoomInWiFiNetworkList = true;
         return PerformStep(CommissioningStage::kReadWiFiNetworks);
