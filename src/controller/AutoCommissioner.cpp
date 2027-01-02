@@ -964,6 +964,8 @@ CHIP_ERROR AutoCommissioner::CommissioningStepFinished(CHIP_ERROR err, Commissio
             app::Clusters::NetworkCommissioning::NetworkCommissioningStatusEnum::kBoundsExceeded)
     {
         // Safe to edit: no other network is left to try, so if this attempt fails the fail-safe reverts the removals.
+        // An app that resumes on a different network type under the same fail-safe keeps the removals, as it keeps any
+        // other earlier network edit; it can disarm the fail-safe first to revert them.
         ChipLogProgress(Controller, "Wi-Fi network list is full, removing the other networks on it before retrying");
         mMadeRoomInWiFiNetworkList = true;
         return PerformStep(CommissioningStage::kReadWiFiNetworks);
